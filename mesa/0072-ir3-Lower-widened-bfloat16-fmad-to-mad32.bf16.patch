@@ -1,0 +1,264 @@
+From 44713f3a61ab8ed4e1dca04f3242a1d24b364dd7 Mon Sep 17 00:00:00 2001
+From: Gordo <2571362260@qq.com>
+Date: Sat, 2 Jan 2027 21:53:11 +0800
+Subject: [PATCH] ir3: Lower widened bfloat16 fmad to mad32.bf16
+
+On GPUs with has_bffmad_mixed_ir3 (a7xx_gen2/gen3 and a8xx), lower
+scalar 32-bit fmad(bf_widened(a), bf_widened(b), c) outside the preamble
+to nir_op_bffmad_mixed_ir3 (mad32.bf16). Recognizes direct 16-bit
+bfloat16 widenings (bf2f, pack_32_2x16_split(0, x@16), ishl(u2u32(x@16),
+16)) as well as packed bfloat2 low/high half-word shifts/masks
+(ishl(w, 16) and iand(w, 0xffff0000)) when fixed-point pruning proves
+the widening instruction becomes dead.
+---
+ src/freedreno/ir3/ir3_nir.c | 223 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 223 insertions(+)
+
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index fc6341d..8e74db3 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -6,6 +6,7 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include "util/set.h"
+ #include "util/u_debug.h"
+ #include "util/u_dynarray.h"
+ #include "util/u_math.h"
+@@ -1547,6 +1548,226 @@ ir3_nir_lower_draw_id(nir_shader *shader)
+                                      nir_metadata_control_flow, NULL);
+ }
+ 
++enum bf16_src_kind {
++   BF16_SRC_NONE = 0,
++   BF16_SRC_DIRECT,
++   BF16_SRC_PACKED_LO,
++   BF16_SRC_PACKED_HI,
++};
++
++struct bf16_src {
++   enum bf16_src_kind kind;
++   nir_scalar value;     /* 16-bit SSA for BF16_SRC_DIRECT */
++   nir_alu_instr *widen; /* ishl/iand instruction for BF16_SRC_PACKED_* */
++   unsigned word_idx;    /* operand index of 32-bit word in widen */
++};
++
++struct bf16_candidate {
++   nir_alu_instr *fmad;
++   struct bf16_src src[2];
++   bool alive;
++};
++
++static struct bf16_src
++match_bf16_src(nir_scalar s)
++{
++   struct bf16_src out = { .kind = BF16_SRC_NONE };
++
++   if (!nir_scalar_is_alu(s))
++      return out;
++
++   nir_alu_instr *alu = nir_def_as_alu(s.def);
++   if (alu->def.num_components != 1 || alu->def.bit_size != 32)
++      return out;
++
++   switch (alu->op) {
++   case nir_op_bf2f: {
++      nir_scalar src0 = nir_scalar_chase_alu_src(s, 0);
++      if (src0.def->bit_size == 16) {
++         out.kind = BF16_SRC_DIRECT;
++         out.value = src0;
++      }
++      return out;
++   }
++   case nir_op_pack_32_2x16_split: {
++      nir_scalar lo = nir_scalar_chase_alu_src(s, 0);
++      nir_scalar hi = nir_scalar_chase_alu_src(s, 1);
++      if (nir_scalar_is_const(lo) && nir_scalar_as_uint(lo) == 0 &&
++          hi.def->bit_size == 16) {
++         out.kind = BF16_SRC_DIRECT;
++         out.value = hi;
++      }
++      return out;
++   }
++   case nir_op_ishl: {
++      nir_scalar shift = nir_scalar_chase_alu_src(s, 1);
++      if (!nir_scalar_is_const(shift) || nir_scalar_as_uint(shift) != 16)
++         return out;
++      nir_scalar base = nir_scalar_chase_alu_src(s, 0);
++      if (nir_scalar_is_alu(base) && nir_scalar_alu_op(base) == nir_op_u2u32) {
++         nir_scalar narrow = nir_scalar_chase_alu_src(base, 0);
++         if (narrow.def->bit_size == 16) {
++            out.kind = BF16_SRC_DIRECT;
++            out.value = narrow;
++            return out;
++         }
++      }
++      out.kind = BF16_SRC_PACKED_LO;
++      out.widen = alu;
++      out.word_idx = 0;
++      return out;
++   }
++   case nir_op_iand: {
++      for (unsigned i = 0; i < 2; i++) {
++         nir_scalar mask = nir_scalar_chase_alu_src(s, i);
++         if (nir_scalar_is_const(mask) && nir_scalar_as_uint(mask) == 0xffff0000u) {
++            out.kind = BF16_SRC_PACKED_HI;
++            out.widen = alu;
++            out.word_idx = 1 - i;
++            return out;
++         }
++      }
++      return out;
++   }
++   default:
++      return out;
++   }
++}
++
++static bool
++widen_only_used_by_alive_candidates(nir_alu_instr *widen, struct set *alive)
++{
++   nir_foreach_use_including_if (use, &widen->def) {
++      if (nir_src_is_if(use))
++         return false;
++      nir_instr *user = nir_src_use_instr(use);
++      if (user->type != nir_instr_type_alu)
++         return false;
++      nir_alu_instr *fmad = nir_instr_as_alu(user);
++      if (!_mesa_set_search(alive, fmad))
++         return false;
++      if (use != &fmad->src[0].src && use != &fmad->src[1].src)
++         return false;
++   }
++   return true;
++}
++
++static bool
++ir3_nir_opt_bffmad(nir_shader *s)
++{
++   if (!s->options->has_bffmad_mixed_ir3)
++      return false;
++
++   bool progress = false;
++
++   nir_foreach_function_impl (impl, s) {
++      struct util_dynarray candidates = UTIL_DYNARRAY_INIT;
++      bool in_preamble = false;
++
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type == nir_instr_type_intrinsic) {
++               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
++               if (op == nir_intrinsic_preamble_start_ir3)
++                  in_preamble = true;
++               else if (op == nir_intrinsic_preamble_end_ir3)
++                  in_preamble = false;
++               continue;
++            }
++            if (in_preamble || instr->type != nir_instr_type_alu)
++               continue;
++
++            nir_alu_instr *alu = nir_instr_as_alu(instr);
++            if (alu->op != nir_op_fmad || alu->def.num_components != 1 ||
++                alu->def.bit_size != 32)
++               continue;
++
++            nir_scalar dst = nir_get_scalar(&alu->def, 0);
++            struct bf16_src s0 = match_bf16_src(nir_scalar_chase_alu_src(dst, 0));
++            struct bf16_src s1 = match_bf16_src(nir_scalar_chase_alu_src(dst, 1));
++            if (s0.kind == BF16_SRC_NONE || s1.kind == BF16_SRC_NONE)
++               continue;
++
++            struct bf16_candidate cand = {
++               .fmad = alu,
++               .src = { s0, s1 },
++               .alive = true,
++            };
++            util_dynarray_append(&candidates, cand);
++         }
++      }
++
++      if (candidates.size == 0) {
++         progress |= nir_progress(false, impl, nir_metadata_control_flow);
++         continue;
++      }
++
++      struct set *alive = _mesa_pointer_set_create(NULL);
++      util_dynarray_foreach (&candidates, struct bf16_candidate, c)
++         _mesa_set_add(alive, c->fmad);
++
++      bool pruned;
++      do {
++         pruned = false;
++         util_dynarray_foreach (&candidates, struct bf16_candidate, c) {
++            if (!c->alive)
++               continue;
++            for (unsigned i = 0; i < 2; i++) {
++               if (!c->src[i].widen)
++                  continue;
++               if (!widen_only_used_by_alive_candidates(c->src[i].widen, alive)) {
++                  c->alive = false;
++                  _mesa_set_remove_key(alive, c->fmad);
++                  pruned = true;
++                  break;
++               }
++            }
++         }
++      } while (pruned);
++
++      bool impl_progress = false;
++      nir_builder b = nir_builder_create(impl);
++
++      util_dynarray_foreach (&candidates, struct bf16_candidate, c) {
++         if (!c->alive)
++            continue;
++
++         nir_def *bf[2];
++         for (unsigned i = 0; i < 2; i++) {
++            b.fp_math_ctrl = nir_fp_fast_math;
++            if (c->src[i].kind == BF16_SRC_DIRECT) {
++               b.cursor = nir_before_instr(&c->fmad->instr);
++               bf[i] = nir_channel(&b, c->src[i].value.def, c->src[i].value.comp);
++            } else {
++               nir_alu_instr *widen = c->src[i].widen;
++               nir_scalar word_s = nir_scalar_chase_alu_src(
++                  nir_get_scalar(&widen->def, 0), c->src[i].word_idx);
++               b.cursor = nir_after_instr(&widen->instr);
++               nir_def *word = nir_channel(&b, word_s.def, word_s.comp);
++               bf[i] = (c->src[i].kind == BF16_SRC_PACKED_LO) ?
++                          nir_u2u16(&b, word) :
++                          nir_u2u16(&b, nir_ushr_imm(&b, word, 16));
++            }
++         }
++
++         b.cursor = nir_before_instr(&c->fmad->instr);
++         nir_def *acc = nir_channel(&b, c->fmad->src[2].src.ssa,
++                                    c->fmad->src[2].swizzle[0]);
++         b.fp_math_ctrl = nir_op_valid_fp_math_ctrl(nir_op_bffmad_mixed_ir3,
++                                                    c->fmad->fp_math_ctrl);
++         nir_def *res = nir_bffmad_mixed_ir3(&b, bf[0], bf[1], acc);
++         nir_def_replace(&c->fmad->def, res);
++         impl_progress = true;
++      }
++
++      util_dynarray_fini(&candidates);
++      _mesa_set_destroy(alive, NULL);
++      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
++   }
++
++   return progress;
++}
++
+ void
+ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+                       const struct ir3_shader_nir_options *options,
+@@ -1783,6 +2004,8 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
+    bool more_late_algebraic = true;
+    while (more_late_algebraic) {
+       more_late_algebraic = OPT(s, nir_opt_algebraic_late);
++      if (!more_late_algebraic && s->options->has_bffmad_mixed_ir3)
++         OPT(s, ir3_nir_opt_bffmad);
+       if (!more_late_algebraic && so->compiler->gen >= 5) {
+          /* Lowers texture operations that have only f2f16 or u2u16 called on
+           * them to have a 16-bit destination.  Also, lower 16-bit texture

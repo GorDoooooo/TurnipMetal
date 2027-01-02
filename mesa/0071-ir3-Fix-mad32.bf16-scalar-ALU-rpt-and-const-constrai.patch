@@ -1,0 +1,59 @@
+From 88c4c7432924736122319f4259d5f3055f39a69a Mon Sep 17 00:00:00 2001
+From: Gordo <2571362260@qq.com>
+Date: Sat, 2 Jan 2027 21:52:23 +0800
+Subject: [PATCH] ir3: Fix mad32.bf16 scalar ALU, rpt, and const constraints
+
+OPC_MAD32_BF16 is declared via INSTR3(MAD32_BF16) (scalar_alu = false)
+and the scalar ALU does not support mad instructions, so leaving
+use_shared = true causes ir3_get_src_shared(..., true) to pass
+IR3_REG_SHARED into src[1] of a vector cat3 instruction. Disable
+use_shared for nir_op_bffmad_mixed_ir3 just like dot_4x8 ops.
+
+In ir3.c, exclude OPC_MAD32_BF16 from ir3_supports_rpt() (matching
+ir3-cat3.xml's no-rptN note for all-GPR sources) and restrict
+IR3_REG_CONST on OPC_MAD32_BF16 to src2 (the 32-bit float accumulator)
+so half-precision bfloat16 multiplicands are never lowered to fp16
+constant registers.
+---
+ src/freedreno/ir3/ir3.c              | 6 +++++-
+ src/freedreno/ir3/ir3_compiler_nir.c | 3 ++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+index 1ceb90c..5059893 100644
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -1889,6 +1889,10 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
+       case OPC_DP2ACC:
+       case OPC_DP4ACC:
+          break;
++      case OPC_MAD32_BF16:
++         if (n == 2)
++            valid_flags |= IR3_REG_CONST;
++         break;
+       case OPC_MAD32_U16:
+          valid_flags = IR3_REG_CONST | IR3_REG_HI;
+          break;
+@@ -2133,7 +2137,7 @@ ir3_supports_rpt(struct ir3_compiler *compiler, unsigned opc)
+          return false;
+       return true;
+    case 3:
+-      return opc != OPC_DP2ACC && opc != OPC_DP4ACC;
++      return opc != OPC_DP2ACC && opc != OPC_DP4ACC && opc != OPC_MAD32_BF16;
+    case 4:
+       return opc != OPC_RCP;
+    default:
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index e3f78ff..dc1cfdd 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -592,7 +592,8 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+       alu->op != nir_op_sdot_4x8_iadd &&
+       alu->op != nir_op_sdot_4x8_iadd_sat &&
+       alu->op != nir_op_sudot_4x8_iadd &&
+-      alu->op != nir_op_sudot_4x8_iadd_sat;
++      alu->op != nir_op_sudot_4x8_iadd_sat &&
++      alu->op != nir_op_bffmad_mixed_ir3;
+ 
+    struct ir3_instruction **def = ir3_get_def(ctx, &alu->def, dst_sz);
+ 
