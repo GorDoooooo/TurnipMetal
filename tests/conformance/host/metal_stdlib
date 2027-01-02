@@ -10,6 +10,7 @@
 #define vertex
 #define fragment
 #define constant
+#define coherent(scope)
 #define device
 #define threadgroup
 #define threadgroup_imageblock
@@ -136,7 +137,7 @@ bool quad_is_first();
 bool quad_any(bool);
 bool quad_all(bool);
 
-enum memory_order { memory_order_relaxed };
+enum memory_order { memory_order_relaxed, memory_order_acq_rel };
 enum class mem_flags { mem_none, mem_device, mem_threadgroup, mem_texture, mem_threadgroup_imageblock };
 mem_flags operator|(mem_flags, mem_flags);
 void threadgroup_barrier(mem_flags);
@@ -148,6 +149,7 @@ using atomic_ulong = atomic<ulong>;
 using atomic_float = atomic<float>;
 #define ATOMIC(name) template <class T> T atomic_##name##_explicit(atomic<T> *, std::type_identity_t<T>, memory_order);
 ATOMIC(fetch_add) ATOMIC(fetch_sub) ATOMIC(fetch_or) ATOMIC(fetch_and) ATOMIC(fetch_xor) ATOMIC(fetch_max) ATOMIC(fetch_min) ATOMIC(exchange)
+uint atomic_exchange_explicit(atomic_uint *, uint, memory_order, mem_flags);
 void atomic_min_explicit(atomic_ulong *, ulong, memory_order);
 void atomic_max_explicit(atomic_ulong *, ulong, memory_order);
 template <class T> T atomic_load_explicit(atomic<T> *, memory_order);

@@ -394,6 +394,40 @@ kernel void run(device atomic_uint *a [[buffer(0)]], device atomic_int *s [[buff
     expectWords(@"tickets", seen, threads, ^uint32_t(uint32_t) { return 1; });
 }
 
+// MSL 4.1 sections 4.8, 6.16.1 and 6.16.4.3. The second exchange in each pair acquires the first group's
+// write, whichever group ran first. Neither group has to wait for the other to be scheduled.
+CASE("compute.acquire-release-across-threadgroups") {
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion(4 << 16 | 1);     // Metal 4.1 with the 26.1 SDK
+    id<MTLComputePipelineState> state = kernel(library(@R"metal(
+kernel void run(coherent(device) device uint *payload [[buffer(0)]],
+                coherent(device) device atomic_uint *flags [[buffer(1)]],
+                device uint *seen [[buffer(2)]], uint group [[threadgroup_position_in_grid]]) {
+    payload[group] = group + 1;
+    uint old = atomic_exchange_explicit(&flags[group / 2], 1u, memory_order_acq_rel, mem_flags::mem_device);
+    if (old == 0) seen[group] = ~0u;
+    if (old == 1) seen[group] = payload[group ^ 1u];
+}
+)metal", options));
+    constexpr uint32_t pairs = 256, groups = 2 * pairs;     // sample independent exchanges in one dispatch
+    id<MTLBuffer> payload = buffer(groups * sizeof(uint32_t));
+    id<MTLBuffer> flags = buffer(pairs * sizeof(uint32_t));
+    id<MTLBuffer> seen = buffer(groups * sizeof(uint32_t));
+    compute(^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setComputePipelineState:state];
+        [encoder setBuffer:payload offset:0 atIndex:0];
+        [encoder setBuffer:flags offset:0 atIndex:1];
+        [encoder setBuffer:seen offset:0 atIndex:2];
+        [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    });
+    // Neither the first group's marker nor its payload can be an unwritten zero.
+    const uint32_t *words = contents<uint32_t>(seen);
+    for (uint32_t i = 0; i < groups; i += 2) {
+        uint32_t a = words[i], b = words[i + 1];
+        require((a == ~0u && b == i + 1) || (b == ~0u && a == i + 2), @"groups %u and %u saw %#x and %#x", i, i + 1, a, b);
+    }
+}
+
 // Values that mostly differ in one of their halves alone.
 CASE("compute.atomics-of-64-bits") {
     constexpr uint32_t threads = 8192, cells = 37;
